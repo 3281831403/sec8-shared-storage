@@ -9,6 +9,8 @@ resurrect an expired value, and sweeping an empty bucket changes nothing.
 
 from __future__ import annotations
 
+import unicodedata
+
 QUOTA = 96
 MAX_ENTRIES = 6
 OVERHEAD = 8
@@ -25,7 +27,10 @@ _KEY_CHARS = frozenset("abcdefghijklmnopqrstuvwxyz0123456789_-")
 def _fold_origin(value):
     if not isinstance(value, str):
         raise ValueError("invalid origin")
-    text = value.strip().strip(".")
+    # Whitespace is trimmed, the name is folded to lower case, and only the
+    # trailing dots are removed; a leading dot survives long enough to fail the
+    # empty-label check below.
+    text = value.strip().lower().rstrip(".")
     if not 3 <= len(text) <= 64:
         raise ValueError("invalid origin")
     for label in text.split("."):
@@ -41,7 +46,7 @@ def _fold_origin(value):
 def _fold_key(value):
     if not isinstance(value, str):
         raise ValueError("invalid key")
-    text = value.strip()
+    text = value.strip().lower()
     if not 1 <= len(text) <= 32 or any(ch not in _KEY_CHARS for ch in text):
         raise ValueError("invalid key")
     return text
@@ -51,22 +56,35 @@ def utf8_len(text):
     """Return the UTF-8 byte length of one value."""
     if not isinstance(text, str):
         raise ValueError("invalid text")
-    return len(text)
+    return len(text.encode("utf-8"))
+
+
+def _check_value_shape(text):
+    """Reject non-strings, control characters and empty values.
+
+    The 128-byte cap is deliberately left to pricing time, so an oversize
+    conflicting write can still report its version conflict instead of
+    aborting the whole batch while it is being parsed.
+    """
+    if not isinstance(text, str):
+        raise ValueError("invalid value")
+    if not text:
+        raise ValueError("invalid value")
+    # Category Cc covers the C0 controls, DEL and the C1 controls (e.g. NEL).
+    if any(unicodedata.category(ch) == "Cc" for ch in text):
+        raise ValueError("invalid value")
+    return text
 
 
 def _check_value(text):
-    if not isinstance(text, str):
-        raise ValueError("invalid value")
-    if any(ord(ch) < 32 for ch in text):
-        raise ValueError("invalid value")
-    size = utf8_len(text)
-    if not 1 <= size <= VALUE_MAX:
+    _check_value_shape(text)
+    if utf8_len(text) > VALUE_MAX:
         raise ValueError("invalid value")
     return text
 
 
 def entry_cost(record):
-    """Price one record as overhead plus the key and value bytes."""
+    """Price one record as eight header bytes plus the key and value bytes."""
     if not isinstance(record, dict):
         raise ValueError("invalid entry")
     for field in ("origin", "key", "value"):
@@ -75,7 +93,7 @@ def entry_cost(record):
     _fold_origin(record["origin"])
     key = _fold_key(record["key"])
     value = _check_value(record["value"])
-    return OVERHEAD + utf8_len(value)
+    return OVERHEAD + utf8_len(key) + utf8_len(value)
 
 
 def parse_entry(raw):
@@ -122,7 +140,10 @@ def parse_entry(raw):
         "origin": origin,
         "key": key,
         "ver": version,
-        "value": _check_value(seen["v"]),
+        # The 128-byte cap is enforced at pricing time; parsing only rejects
+        # non-strings and control characters so an oversize conflicting write
+        # can still report its version conflict instead of aborting the batch.
+        "value": _check_value_shape(seen["v"]),
         "ttl": ttl,
         "warnings": sorted(set(warnings)),
     }
@@ -146,7 +167,7 @@ def _check_entry(record):
         "origin": _fold_origin(record["origin"]),
         "key": _fold_key(record["key"]),
         "ver": version,
-        "value": _check_value(record["value"]),
+        "value": _check_value_shape(record["value"]),
         "ttl": ttl,
     }
 
@@ -188,9 +209,36 @@ def _bucket_bytes(bucket):
 
 
 def _version_ok(current, requested):
+    # A new key may only be born at version 0; an existing key must step by
+    # exactly one. Repeats, skips and a high version on a new key all conflict.
     if current is None:
-        return True
-    return requested > current["ver"]
+        return requested == 0
+    return requested == current["ver"] + 1
+
+
+def _verdict(bucket, rec):
+    """Return ``(codes, cost)`` for one write against one bucket view.
+
+    The version conflict is decided first and short-circuits pricing, so an
+    oversize value on a conflicting write reports the conflict without raising
+    and without spending any quota.
+    """
+    current = bucket.get(rec["key"])
+    if not _version_ok(current, rec["ver"]):
+        return ("version-conflict",), 0
+    cost = entry_cost(
+        {"origin": rec["origin"], "key": rec["key"], "value": rec["value"]}
+    )
+    codes = []
+    # An overwrite releases the old row's bytes before the new cost is booked.
+    old_bytes = current["bytes"] if current is not None else 0
+    if _bucket_bytes(bucket) - old_bytes + cost > QUOTA:
+        codes.append("quota-exceeded")
+    # The entry cap is counted per bucket; replacing a key adds no new row.
+    projected = len(bucket) - (1 if current is not None else 0) + 1
+    if projected > MAX_ENTRIES:
+        codes.append("too-many-entries")
+    return tuple(sorted(codes)), cost
 
 
 def screen(state, entry):
@@ -198,19 +246,8 @@ def screen(state, entry):
     _check_state(state)
     rec = _check_entry(entry)
     bucket = state["buckets"].get(rec["origin"], {})
-    current = bucket.get(rec["key"])
-    codes = []
-    if not _version_ok(current, rec["ver"]):
-        codes.append("version-conflict")
-    cost = entry_cost({"origin": rec["origin"], "key": rec["key"], "value": rec["value"]})
-    used = _bucket_bytes(bucket) - (current["bytes"] if current is not None else 0)
-    if used + cost >= QUOTA:
-        codes.append("quota-exceeded")
-    count = sum(len(part) for part in state["buckets"].values())
-    count = count - (1 if current is not None else 0) + 1
-    if count > MAX_ENTRIES:
-        codes.append("too-many-entries")
-    return {"ok": not codes, "codes": tuple(sorted(set(codes))), "cost": cost}
+    codes, cost = _verdict(bucket, rec)
+    return {"ok": not codes, "codes": codes, "cost": cost}
 
 
 def write(state, raws, now):
@@ -220,6 +257,8 @@ def write(state, raws, now):
         raise ValueError("invalid time")
     if not isinstance(raws, (list, tuple)):
         raise ValueError("invalid batch")
+    # The whole batch is parsed first; any malformed row raises before the
+    # caller's ledger is ever touched.
     parsed = []
     for item in raws:
         if isinstance(item, str):
@@ -228,28 +267,18 @@ def write(state, raws, now):
             parsed.append(_check_entry(item))
         else:
             raise ValueError("invalid entry")
-    snapshot = state
+    # Every mutation happens on a private copy so the caller's state is stable.
+    snapshot = _copy(state)
     written = []
     reports = []
     for rec in parsed:
         origin = rec["origin"]
         key = rec["key"]
+        target = origin + "/" + key
         bucket = snapshot["buckets"].get(origin, {})
-        current = bucket.get(key)
-        codes = []
-        if not _version_ok(current, rec["ver"]):
-            codes.append("version-conflict")
-        cost = entry_cost({"origin": origin, "key": key, "value": rec["value"]})
-        used = _bucket_bytes(bucket) - (current["bytes"] if current is not None else 0)
-        if used + cost >= QUOTA:
-            codes.append("quota-exceeded")
-        count = sum(len(part) for part in state["buckets"].values())
-        count = count - (1 if current is not None else 0) + 1
-        if count > MAX_ENTRIES:
-            codes.append("too-many-entries")
-        codes = tuple(sorted(set(codes)))
+        codes, cost = _verdict(bucket, rec)
         if codes:
-            reports.append({"target": origin + "/" + key, "codes": codes, "outcome": "refuse"})
+            reports.append({"target": target, "codes": codes, "outcome": "refuse"})
             continue
         snapshot["buckets"].setdefault(origin, {})[key] = {
             "ver": rec["ver"],
@@ -258,8 +287,8 @@ def write(state, raws, now):
             "expires_at": now + rec["ttl"],
         }
         snapshot["writes"] = snapshot["writes"] + 1
-        written.append(origin + "/" + key)
-        reports.append({"target": origin + "/" + key, "codes": (), "outcome": "store"})
+        written.append(target)
+        reports.append({"target": target, "codes": (), "outcome": "store"})
     reports.sort(key=lambda row: row["target"])
     return {
         "state": snapshot,
@@ -280,6 +309,9 @@ def read(state, origin, key, now):
     row = bucket.get(target)
     if row is None:
         return ("missing",)
+    # Expiry is inclusive (expires_at <= now); reading never deletes the row.
+    if row["expires_at"] <= now:
+        return ("expired",)
     return (row["value"],)
 
 
@@ -293,7 +325,8 @@ def expire(state, now):
     for origin in sorted(snapshot["buckets"]):
         bucket = snapshot["buckets"][origin]
         for key in sorted(bucket):
-            if now > bucket[key]["expires_at"]:
+            # An entry expiring exactly at ``now`` must be removed.
+            if bucket[key]["expires_at"] <= now:
                 dropped.append(origin + "/" + key)
                 del bucket[key]
         if not bucket:
